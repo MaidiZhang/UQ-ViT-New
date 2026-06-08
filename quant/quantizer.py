@@ -2,6 +2,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 GELU_MIN =  -0.16997122764587402
+bias_arr = [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.02, 0.03, 0.04, 0.05, 0.1, 0.2, 0.3]
 
 def calculate_quantiles(x, pct):
     """
@@ -233,6 +234,249 @@ class UniformQuantizer(nn.Module):
         delta = 2*abs_m / (2 ** self.n_bits - 1)
         x_float_q = torch.clamp(torch.round(x / delta), -self.n_levels/2, self.n_levels/2 - 1) * delta
         return x_float_q
+
+
+class BaseLogQuantizer(nn.Module):
+    def __init__(self, n_bits: int = 8, channel_wise: bool = False):
+        super(BaseLogQuantizer, self).__init__()
+        assert 2 <= n_bits <= 9, 'bitwidth not supported'
+        self.n_bits = n_bits
+        self.n_levels = 2 ** (self.n_bits - 1)
+        self.delta = None
+        self.inited = False
+        self.channel_wise = channel_wise
+        self.bias = 0
+        self.bias_arr = None
+        self.do_search = False
+        self.evo_rounds = 100
+
+    def set_bias_search(self, search: bool = False, rounds: int = 100):
+        self.do_search = search
+        self.evo_rounds = rounds
+
+    def forward(self, x: torch.Tensor):
+        if self.inited is False:
+            self.bias_arr = bias_arr
+            self.delta, self.bias = self.init_quantization_scale(x)
+            self.inited = True
+
+        if self.do_search is True:
+            self.bias = self.search_bias(x)
+
+        x_dequant = self.quantize(x, self.delta, self.bias)
+        return x_dequant
+
+    def search_bias(self, x: torch.Tensor):
+        x_clone = x.clone().detach()
+        self.bias_arr = torch.tensor(bias_arr, device=x.device)
+
+        def get_score(bias):
+            x_q = self.quantize(x_clone, self.delta, bias)
+            return lp_loss(x_clone, x_q, p=2, reduction='all').item()
+
+        current_scores = torch.tensor([get_score(bias) for bias in self.bias_arr])
+        for iteration in range(self.evo_rounds):
+            scale = max(0.1, 1.0 - iteration / self.evo_rounds)
+            perturbation = (torch.rand_like(self.bias_arr) - 0.5) * self.bias_arr * scale
+            perturbed_arr = self.bias_arr + perturbation
+            new_scores = torch.tensor([get_score(bias) for bias in perturbed_arr])
+
+            all_bias = torch.cat([self.bias_arr, perturbed_arr], dim=0)
+            all_scores = torch.cat([current_scores, new_scores], dim=0)
+
+            top_indices = torch.argsort(all_scores)[:len(self.bias_arr)]
+            self.bias_arr = all_bias[top_indices]
+            current_scores = all_scores[top_indices]
+
+        return self.bias_arr[0].item()
+
+    def init_quantization_scale(self, x: torch.Tensor):
+        cur_bias = 0
+        x_clone = x.clone().detach()
+        delta = x_clone.abs().max()
+        x_q = self.quantize(x_clone, delta, cur_bias)
+        best_score = lp_loss(x_clone, x_q, p=2, reduction='all')
+
+        for pct in [0.999, 0.9999, 0.99999]:
+            for bias in bias_arr:
+                try:
+                    new_delta = torch.quantile((x_clone.abs() + bias).reshape(-1), pct)
+                except RuntimeError:
+                    new_delta = torch.tensor(np.percentile(
+                        (x_clone.abs() + bias).reshape(-1).cpu(), pct * 100),
+                        device=x_clone.device,
+                        dtype=torch.float32)
+                x_q = self.quantize(x_clone, new_delta, bias)
+                score = lp_loss(x_clone, x_q, p=2, reduction='all')
+                if score < best_score:
+                    best_score = score
+                    delta = new_delta
+                    cur_bias = bias
+        return delta, cur_bias
+
+    def quantize(self, x, delta, bias):
+        raise NotImplementedError("Subclasses must implement quantize method")
+
+
+class Log2Quantizer(BaseLogQuantizer):
+    def quantize(self, x, delta, bias):
+        mask_zero = x < 0
+        x1 = x.abs() + bias
+        x_int = torch.round(-1 * (x1 / delta).log2())
+        x_int[mask_zero] = x_int[mask_zero] * -1
+        mask_1 = x_int >= self.n_levels
+        mask_2 = x_int < self.n_levels * -1
+        x_quant = torch.clamp(x_int, self.n_levels * -1, self.n_levels - 1)
+        x_quant[mask_zero] = x_quant[mask_zero] * -1
+        x_float_q = 2 ** (-1 * x_quant)
+        x_float_q = x_float_q * delta - bias
+        x_float_q[mask_1] = 0
+        x_float_q[mask_2] = 0
+        x_float_q[mask_zero] = x_float_q[mask_zero] * -1
+        return x_float_q
+
+
+class LogSqrt2Quantizer(BaseLogQuantizer):
+    def quantize(self, x, delta, bias):
+        from math import sqrt
+        mask_zero = x < 0
+        x1 = x.abs() + bias
+        x_int = torch.round(-1 * (x1 / delta).log2() * 2)
+        x_int[mask_zero] = x_int[mask_zero] * -1
+        mask_1 = x_int >= self.n_levels
+        mask_2 = x_int < self.n_levels * -1
+        x_quant = torch.clamp(x_int, self.n_levels * -1, self.n_levels - 1)
+        x_quant[mask_zero] = x_quant[mask_zero] * -1
+        odd_mask = (x_quant % 2) * (sqrt(2) - 1) + 1
+        x_float_q = 2 ** (-1 * torch.ceil(x_quant / 2)) * odd_mask * delta - bias
+        x_float_q[mask_1] = 0
+        x_float_q[mask_2] = 0
+        x_float_q[mask_zero] = x_float_q[mask_zero] * -1
+        return x_float_q
+
+
+class LogQurt2Quantizer(BaseLogQuantizer):
+    def __init__(self, n_bits: int = 8, channel_wise: bool = False):
+        super().__init__(n_bits, channel_wise)
+        self.factor = None
+
+    def _init_factor(self, device, dtype):
+        if self.factor is None:
+            self.factor = torch.ones(4, device=device, dtype=dtype)
+            for i in range(1, 4):
+                self.factor[i] = 2 ** (i / 4)
+
+    def quantize(self, x, delta, bias):
+        self._init_factor(x.device, x.dtype)
+        mask_zero = x < 0
+        x1 = x.abs() + bias
+        x_int = torch.round(-1 * (x1 / delta).log2() * 4)
+        x_int[mask_zero] = x_int[mask_zero] * -1
+        mask_1 = x_int >= self.n_levels
+        mask_2 = x_int < self.n_levels * -1
+        x_quant = torch.clamp(x_int, self.n_levels * -1, self.n_levels - 1)
+        x_quant[mask_zero] = x_quant[mask_zero] * -1
+        left_mask = x_quant % 4
+        for i in range(4):
+            i_idx = 3 - i
+            left_mask[left_mask == i_idx] = self.factor[i_idx]
+        x_float_q = 2 ** (-1 * torch.floor(x_quant / 4)) / left_mask * delta - bias
+        x_float_q[mask_1] = 0
+        x_float_q[mask_2] = 0
+        x_float_q[mask_zero] = x_float_q[mask_zero] * -1
+        return x_float_q
+
+
+class ATQ(nn.Module):
+    def __init__(self, n_bits: int = 8, channel_wise: bool = False, attn: bool = False, percentile: float = 95.0):
+        super(ATQ, self).__init__()
+        assert 2 <= n_bits <= 8, 'bitwidth not supported'
+        self.primary_n_bits = n_bits
+        if attn:
+            self.primary_n_bits = n_bits + 1
+        self.compensation_n_bits = n_bits
+        self.channel_wise = channel_wise
+        self.inited = False
+        self.log_inited = False
+        self.log_primary = Log2Quantizer(self.primary_n_bits, self.channel_wise)
+        self.log_compensation = LogSqrt2Quantizer(self.compensation_n_bits, self.channel_wise)
+        self.pct = percentile / 100
+        self.threshold = None
+        self.quantizer_arr = [Log2Quantizer, LogSqrt2Quantizer, LogQurt2Quantizer]
+        self.do_search = False
+        self.evo_rounds = 100
+
+    def quantize(self, x, qtz1, qtz2):
+        x1 = qtz1(x)
+        r1 = x - x1
+        try:
+            threshold = torch.quantile(r1.abs().reshape(-1), self.pct)
+        except RuntimeError:
+            threshold = torch.tensor(np.percentile(
+                r1.abs().reshape(-1).cpu(), self.pct * 100),
+                device=r1.device,
+                dtype=torch.float32)
+        mask = r1.abs() <= threshold
+        r1[mask] = 0
+        x2 = qtz2(r1)
+        x = x1 + x2
+        return x
+
+    def init_base(self, x: torch.Tensor):
+        base1, base2 = None, None
+        x_clone = x.clone().detach()
+        quantizer_arr = [Log2Quantizer, LogSqrt2Quantizer, LogQurt2Quantizer]
+        best_score = float('inf')
+        for i in range(3):
+            for j in range(3):
+                x_q = self.quantize(
+                    x_clone,
+                    quantizer_arr[i](self.primary_n_bits, self.channel_wise),
+                    quantizer_arr[j](self.compensation_n_bits, self.channel_wise)
+                )
+                score = lp_loss(x_clone, x_q, p=2, reduction='all')
+                if score < best_score:
+                    best_score = score
+                    base1 = i
+                    base2 = j
+        return base1, base2
+
+    def forward(self, x: torch.Tensor):
+        if self.log_inited is False:
+            self.log_inited = True
+            i, j = self.init_base(x)
+            self.log_primary, self.log_compensation = (
+                self.quantizer_arr[i](self.primary_n_bits, self.channel_wise),
+                self.quantizer_arr[j](self.compensation_n_bits, self.channel_wise)
+            )
+            if self.do_search:
+                self.log_primary.set_bias_search(self.do_search, self.evo_rounds)
+                self.log_compensation.set_bias_search(self.do_search, self.evo_rounds)
+
+        x1 = self.log_primary(x)
+        r1 = x - x1
+
+        if self.inited is False:
+            self.inited = True
+            try:
+                threshold = torch.quantile(r1.abs().reshape(-1), self.pct)
+            except RuntimeError:
+                threshold = torch.tensor(np.percentile(
+                    r1.abs().reshape(-1).cpu(), self.pct * 100),
+                    device=r1.device,
+                    dtype=torch.float32)
+            self.threshold = threshold
+
+        mask = r1.abs() <= self.threshold
+        r1[mask] = 0
+
+        x2 = self.log_compensation(r1)
+        x = x1 + x2
+        if self.do_search:
+            self.log_primary.do_search = False
+            self.log_compensation.do_search = False
+            self.do_search = False
+        return x
 
 
 

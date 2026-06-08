@@ -35,6 +35,11 @@ def get_args_parser():
                         type=int, help='bit-precision of weights')
     parser.add_argument('--a_bits', default=4,
                         type=int, help='bit-precision of activation')
+    parser.add_argument('--attn-quantizer', default='demax',
+                        choices=['uniform', 'demax', 'log2', 'logsqrt2', 'logqurt2', 'atq'],
+                        help='quantizer for post-softmax attention scores')
+    parser.add_argument('--attn-atq-percentile', default=95.0,
+                        type=float, help='tail percentile used by ATQ attention quantizer')
 
     return parser
 
@@ -112,7 +117,13 @@ def main():
 
     wq_params = {'n_bits': args.w_bits, 'channel_wise': True}
     aq_params = {'n_bits': args.a_bits, 'channel_wise': False}
-    q_model = quant_model(copy.deepcopy(model), input_quant_params=aq_params, weight_quant_params=wq_params)
+    q_model = quant_model(
+        copy.deepcopy(model),
+        input_quant_params=aq_params,
+        weight_quant_params=wq_params,
+        attn_quantizer=args.attn_quantizer,
+        atq_percentile=args.attn_atq_percentile
+    )
     q_model.to(device)
     q_model.eval()
     
@@ -173,7 +184,7 @@ def main():
                 recon_model(child_module, getattr(fp_module, name), name) 
 
     set_quant_state(q_model, input_quant=False, weight_quant=False)
-    recon_model(q_model, model)
+    #recon_model(q_model, model)
     set_quant_state(q_model, input_quant=True, weight_quant=True)
     with torch.inference_mode():
         for calib_data in tqdm(calib_dataset, desc="Calibration Progress", unit="batch"):

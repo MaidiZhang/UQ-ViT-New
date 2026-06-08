@@ -4,12 +4,13 @@ from utils.build_model import MatMul
 from .quant_modules import QuantConv2d, QuantLinear, QuantMatMul, QuantLinear_no_b
 
 
-def quant_model(model, input_quant_params={}, weight_quant_params={}):
+def quant_model(model, input_quant_params={}, weight_quant_params={}, attn_quantizer='demax', atq_percentile=95.0):
 
     input_quant_params_matmul1 = deepcopy(input_quant_params)
     # post-softmax
     input_quant_params_matmul2 = deepcopy(input_quant_params)
-    input_quant_params_matmul2['demax_quant'] = True
+    input_quant_params_matmul2['attn_quantizer'] = attn_quantizer
+    input_quant_params_matmul2['atq_percentile'] = atq_percentile
     # SimQuant
     input_quant_params_channel = deepcopy(input_quant_params)
     input_quant_params_channel['channel_wise'] = True
@@ -48,9 +49,9 @@ def quant_model(model, input_quant_params={}, weight_quant_params={}):
             # Linear Layer
             idx = idx + 1 if idx != 0 else idx
             if 'qkv' in name or 'fc1' in name or 'reduction' in name :
-                new_m = QuantLinear(m.in_features, m.out_features, input_quant_params_channel, weight_quant_params, norm_quant = True)
+                new_m = QuantLinear(m.in_features, m.out_features, input_quant_params_channel, weight_quant_params, norm_quant = False)
             elif 'fc2' in name or ("proj" in name ):
-                new_m = QuantLinear_no_b(m.in_features, m.out_features, input_quant_params_channel, weight_quant_params, norm_quant = True)
+                new_m = QuantLinear_no_b(m.in_features, m.out_features, input_quant_params_channel, weight_quant_params, norm_quant = False)
             else:
                 new_m = QuantLinear(m.in_features, m.out_features, input_quant_params, weight_quant_params,)
             new_m.weight.data = m.weight.data
@@ -78,4 +79,3 @@ def set_initquant_state(model, inited=False):
     for m in model.modules():
         if isinstance(m, (QuantConv2d, QuantLinear, QuantMatMul, QuantLinear_no_b)):
             m.set_initquant_state(inited = inited)
-

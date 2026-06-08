@@ -7,20 +7,49 @@ Below are instructions for reproducing the classification results of UQ-ViT.
 - You can quantize and evaluate a single model using the following command:
 
 ```bash
-python test.py [--model] [--dataset] [--w_bit] [--a_bit]
+python test.py [--model] [--dataset] [--w_bits] [--a_bits] [--attn-quantizer] [--attn-atq-percentile]
 
 optional arguments:
 --model: Model architecture, the choises can be: 
     vit_small, vit_base, deit_tiny, deit_small, deit_base, swin_tiny, swin_small.
 --dataset: Path to ImageNet dataset.
---w_bit: Bit-precision of weights, default=4.
---a_bit: Bit-precision of activation, default=4.
+--w_bits: Bit-precision of weights, default=4.
+--a_bits: Bit-precision of activation, default=4.
+--attn-quantizer: Quantizer used for post-softmax attention scores in `matmul2`.
+    Available choices: uniform, demax, log2, logsqrt2, logqurt2, atq.
+    Default: demax.
+--attn-atq-percentile: Tail percentile used by ATQ residual compensation.
+    This argument is only used when `--attn-quantizer atq`, default=95.0.
 ```
 
 - Example: Quantize *DeiT-S* at W4/A4 precision:
 
 ```bash
 python test.py --model deit_small --dataset <YOUR_DATA_DIR>
+```
+
+- Example: Quantize post-softmax attention scores with `Log2Quantizer`:
+
+```bash
+python test.py --model deit_small --dataset <YOUR_DATA_DIR> --attn-quantizer log2
+```
+
+- Example: Quantize post-softmax attention scores with `LogSqrt2Quantizer`:
+
+```bash
+python test.py --model deit_small --dataset <YOUR_DATA_DIR> --attn-quantizer logsqrt2
+```
+
+- Example: Quantize post-softmax attention scores with `ATQ`:
+
+```bash
+python test.py --model deit_small --dataset <YOUR_DATA_DIR> --attn-quantizer atq
+```
+
+- Example: Quantize post-softmax attention scores with `LogQurt2Quantizer`:
+
+```bash
+python test.py --model deit_small --dataset <YOUR_DATA_DIR> --attn-quantizer logqurt2
 ```
 
 ## Results

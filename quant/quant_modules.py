@@ -2,9 +2,63 @@ from copy import deepcopy
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from .quantizer import (UniformQuantizer_DeMax, UniformQuantizer)
+from .quantizer import (
+    ATQ,
+    Log2Quantizer,
+    LogQurt2Quantizer,
+    LogSqrt2Quantizer,
+    UniformQuantizer_DeMax,
+    UniformQuantizer,
+)
 
 GELU_MIN =  -0.16997122764587402
+
+ATTN_SCORE_QUANTIZER_CHOICES = ("uniform", "demax", "log2", "logsqrt2", "logqurt2", "atq")
+
+
+def _strip_attn_quant_params(input_quant_params):
+    quant_params = deepcopy(input_quant_params)
+    quant_params.pop('attn_quantizer', None)
+    quant_params.pop('demax_quant', None)
+    quant_params.pop('atq_percentile', None)
+    return quant_params
+
+
+def build_attn_score_quantizer(quantizer_name, input_quant_params):
+    quantizer_name = quantizer_name.lower()
+    quant_params = _strip_attn_quant_params(input_quant_params)
+    atq_percentile = input_quant_params.get('atq_percentile', 95.0)
+
+    if quantizer_name == "uniform":
+        return UniformQuantizer(**quant_params)
+    if quantizer_name == "demax":
+        return UniformQuantizer_DeMax(**quant_params)
+    if quantizer_name == "log2":
+        return Log2Quantizer(**quant_params)
+    if quantizer_name == "logsqrt2":
+        return LogSqrt2Quantizer(**quant_params)
+    if quantizer_name == "logqurt2":
+        return LogQurt2Quantizer(**quant_params)
+    if quantizer_name == "atq":
+        return ATQ(**quant_params, attn=True, percentile=atq_percentile)
+
+    raise ValueError(
+        "Unsupported attention score quantizer '{}'. Choose from {}.".format(
+            quantizer_name, ", ".join(ATTN_SCORE_QUANTIZER_CHOICES)
+        )
+    )
+
+
+def _set_quantizer_init_state(quantizer, inited=False):
+    if hasattr(quantizer, 'inited'):
+        quantizer.inited = inited
+    if not inited and hasattr(quantizer, 'log_inited'):
+        quantizer.log_inited = False
+    if not inited:
+        for sub_quantizer_name in ('log_primary', 'log_compensation'):
+            sub_quantizer = getattr(quantizer, sub_quantizer_name, None)
+            if sub_quantizer is not None:
+                _set_quantizer_init_state(sub_quantizer, inited)
 
 class QuantConv2d(nn.Conv2d):
     """
@@ -289,12 +343,16 @@ class QuantMatMul(nn.Module):
                  input_quant_params={}):
         super(QuantMatMul, self).__init__()
         input_quant_params_matmul = deepcopy(input_quant_params)
-        if 'demax_quant' in input_quant_params_matmul:
-            input_quant_params_matmul.pop('demax_quant')
-            self.quantizer_A = UniformQuantizer_DeMax(**input_quant_params_matmul)
+        attn_quantizer = input_quant_params_matmul.get('attn_quantizer', None)
+        if attn_quantizer is None and input_quant_params_matmul.get('demax_quant', False):
+            attn_quantizer = 'demax'
+
+        quant_params = _strip_attn_quant_params(input_quant_params_matmul)
+        if attn_quantizer is not None:
+            self.quantizer_A = build_attn_score_quantizer(attn_quantizer, input_quant_params_matmul)
         else:
-            self.quantizer_A = UniformQuantizer(**input_quant_params_matmul)
-        self.quantizer_B = UniformQuantizer(**input_quant_params_matmul)
+            self.quantizer_A = UniformQuantizer(**quant_params)
+        self.quantizer_B = UniformQuantizer(**quant_params)
         self.use_quantizer_A = True
         self.use_input_quant = False
 
@@ -307,8 +365,8 @@ class QuantMatMul(nn.Module):
         self.use_input_quant = input_quant
 
     def set_initquant_state(self, inited=False):
-        self.quantizer_A.inited= inited
-        self.quantizer_B.inited = inited
+        _set_quantizer_init_state(self.quantizer_A, inited)
+        _set_quantizer_init_state(self.quantizer_B, inited)
 
     def forward(self, A, B):
         if self.use_input_quant:
