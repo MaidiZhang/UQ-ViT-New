@@ -1,9 +1,12 @@
 from copy import deepcopy
+import os
+import re
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from .quantizer import (
     ATQ,
+    DeMaxLog,
     Log2Quantizer,
     LogQurt2Quantizer,
     LogSqrt2Quantizer,
@@ -13,15 +16,51 @@ from .quantizer import (
 
 GELU_MIN =  -0.16997122764587402
 
-ATTN_SCORE_QUANTIZER_CHOICES = ("uniform", "demax", "log2", "logsqrt2", "logqurt2", "atq")
+ATTN_SCORE_QUANTIZER_CHOICES = ("no", "uniform", "demax", "demaxlog", "log2", "logsqrt2", "logqurt2", "atq")
 
 
 def _strip_attn_quant_params(input_quant_params):
     quant_params = deepcopy(input_quant_params)
-    quant_params.pop('attn_quantizer', None)
+    quant_params.pop('post_softmax_quantizer', None)
     quant_params.pop('demax_quant', None)
     quant_params.pop('atq_percentile', None)
+    quant_params.pop('visual', None)
+    quant_params.pop('visual_dir', None)
     return quant_params
+
+
+def _safe_filename(name):
+    return re.sub(r'[^0-9A-Za-z_.-]+', '_', name)
+
+
+def _select_heatmap_tensor(x):
+    x = x.detach().float().cpu()
+    while x.dim() > 2:
+        x = x[0]
+    return x
+
+
+def _save_attn_diff_heatmap(before, after, output_dir, module_name, quantizer_name):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+
+    before = _select_heatmap_tensor(before)
+    after = _select_heatmap_tensor(after)
+    diff = (after - before).abs()
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    fig, ax = plt.subplots(1, 1, figsize=(5, 4), constrained_layout=True)
+    image = ax.imshow(diff.numpy(), cmap='magma')
+    ax.set_title('Abs diff')
+    ax.set_xticks([])
+    ax.set_yticks([])
+    fig.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
+
+    filename = '{}_{}_diff.png'.format(_safe_filename(module_name), _safe_filename(quantizer_name))
+    fig.savefig(os.path.join(output_dir, filename), dpi=160)
+    plt.close(fig)
 
 
 def build_attn_score_quantizer(quantizer_name, input_quant_params):
@@ -29,10 +68,14 @@ def build_attn_score_quantizer(quantizer_name, input_quant_params):
     quant_params = _strip_attn_quant_params(input_quant_params)
     atq_percentile = input_quant_params.get('atq_percentile', 95.0)
 
+    if quantizer_name == "no":
+        return None
     if quantizer_name == "uniform":
         return UniformQuantizer(**quant_params)
     if quantizer_name == "demax":
         return UniformQuantizer_DeMax(**quant_params)
+    if quantizer_name == "demaxlog":
+        return DeMaxLog(**quant_params)
     if quantizer_name == "log2":
         return Log2Quantizer(**quant_params)
     if quantizer_name == "logsqrt2":
@@ -340,21 +383,29 @@ class QuantMatMul(nn.Module):
     Class to quantize weights of given Linear layer
     """
     def __init__(self,
-                 input_quant_params={}):
+                 input_quant_params={},
+                 name='matmul',
+                 visual=False,
+                 visual_dir='attn_debug_outputs'):
         super(QuantMatMul, self).__init__()
         input_quant_params_matmul = deepcopy(input_quant_params)
-        attn_quantizer = input_quant_params_matmul.get('attn_quantizer', None)
-        if attn_quantizer is None and input_quant_params_matmul.get('demax_quant', False):
-            attn_quantizer = 'demax'
+        post_softmax_quantizer = input_quant_params_matmul.get('post_softmax_quantizer', None)
+        if post_softmax_quantizer is None and input_quant_params_matmul.get('demax_quant', False):
+            post_softmax_quantizer = 'demax'
 
         quant_params = _strip_attn_quant_params(input_quant_params_matmul)
-        if attn_quantizer is not None:
-            self.quantizer_A = build_attn_score_quantizer(attn_quantizer, input_quant_params_matmul)
+        if post_softmax_quantizer is not None:
+            self.quantizer_A = build_attn_score_quantizer(post_softmax_quantizer, input_quant_params_matmul)
         else:
             self.quantizer_A = UniformQuantizer(**quant_params)
         self.quantizer_B = UniformQuantizer(**quant_params)
-        self.use_quantizer_A = True
+        self.use_quantizer_A = post_softmax_quantizer != 'no'
         self.use_input_quant = False
+        self.name = name
+        self.post_softmax_quantizer = post_softmax_quantizer if post_softmax_quantizer is not None else 'uniform'
+        self.visual = visual
+        self.visual_dir = visual_dir
+        self.visual_saved = False
 
     def __repr__(self):
         s = super(QuantMatMul, self).__repr__()
@@ -371,7 +422,17 @@ class QuantMatMul(nn.Module):
     def forward(self, A, B):
         if self.use_input_quant:
             if  self.use_quantizer_A:
+                A_before_quant = A
                 A = self.quantizer_A(A)
+                if self.visual and not self.visual_saved:
+                    _save_attn_diff_heatmap(
+                        A_before_quant,
+                        A,
+                        self.visual_dir,
+                        self.name,
+                        self.post_softmax_quantizer,
+                    )
+                    self.visual_saved = True
                 B = self.quantizer_B(B)
             else:
                 A = A

@@ -35,11 +35,13 @@ def get_args_parser():
                         type=int, help='bit-precision of weights')
     parser.add_argument('--a_bits', default=4,
                         type=int, help='bit-precision of activation')
-    parser.add_argument('--attn-quantizer', default='demax',
-                        choices=['uniform', 'demax', 'log2', 'logsqrt2', 'logqurt2', 'atq'],
+    parser.add_argument('--post-softmax-quantizer', default='demax',
+                        choices=['no', 'uniform', 'demax', 'demaxlog', 'log2', 'logsqrt2', 'logqurt2', 'atq'],
                         help='quantizer for post-softmax attention scores')
     parser.add_argument('--attn-atq-percentile', default=95.0,
                         type=float, help='tail percentile used by ATQ attention quantizer')
+    parser.add_argument('--visual', action='store_true',
+                        help='save pre/post attention score quantization heatmaps to attn_debug_outputs')
 
     return parser
 
@@ -121,8 +123,10 @@ def main():
         copy.deepcopy(model),
         input_quant_params=aq_params,
         weight_quant_params=wq_params,
-        attn_quantizer=args.attn_quantizer,
-        atq_percentile=args.attn_atq_percentile
+        post_softmax_quantizer=args.post_softmax_quantizer,
+        atq_percentile=args.attn_atq_percentile,
+        visual=args.visual,
+        visual_dir='attn_debug_outputs'
     )
     q_model.to(device)
     q_model.eval()

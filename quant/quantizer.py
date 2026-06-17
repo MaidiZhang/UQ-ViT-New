@@ -261,6 +261,7 @@ class BaseLogQuantizer(nn.Module):
             self.inited = True
 
         if self.do_search is True:
+            print("Start Searching Bias...")
             self.bias = self.search_bias(x)
 
         x_dequant = self.quantize(x, self.delta, self.bias)
@@ -320,6 +321,7 @@ class BaseLogQuantizer(nn.Module):
 
 class Log2Quantizer(BaseLogQuantizer):
     def quantize(self, x, delta, bias):
+        # self.set_bias_search(True,100)
         mask_zero = x < 0
         x1 = x.abs() + bias
         x_int = torch.round(-1 * (x1 / delta).log2())
@@ -339,6 +341,7 @@ class Log2Quantizer(BaseLogQuantizer):
 class LogSqrt2Quantizer(BaseLogQuantizer):
     def quantize(self, x, delta, bias):
         from math import sqrt
+        # self.set_bias_search(True, 100)
         mask_zero = x < 0
         x1 = x.abs() + bias
         x_int = torch.round(-1 * (x1 / delta).log2() * 2)
@@ -367,6 +370,7 @@ class LogQurt2Quantizer(BaseLogQuantizer):
                 self.factor[i] = 2 ** (i / 4)
 
     def quantize(self, x, delta, bias):
+        # self.set_bias_search(True, 100)
         self._init_factor(x.device, x.dtype)
         mask_zero = x < 0
         x1 = x.abs() + bias
@@ -509,5 +513,34 @@ class UniformQuantizer_DeMax(nn.Module):
         max_values_1, max_indices_1 = torch.max(x, dim=3, keepdim=True)
         self.delta = max_values_1/(self.n_levels - 1)
         x_dequant = (torch.clamp(torch.round(x / self.delta) + self.zero_point, 0, self.n_levels - 1) - self.zero_point) * self.delta + sub_x
+        return x_dequant
+
+
+class DeMaxLog(nn.Module):
+    def __init__(self, n_bits: int = 8, channel_wise: bool = False):
+        super(DeMaxLog, self).__init__()
+        assert 2 <= n_bits <= 8, 'bitwidth not supported'
+        self.n_bits = n_bits
+        self.channel_wise = channel_wise
+        self.inited = False
+        self.quantizer = Log2Quantizer(n_bits=self.n_bits, channel_wise=False)
+
+    def forward(self, x: torch.Tensor, x1=None):
+        return self.init_quantization_demax_log(x)
+
+    def init_quantization_demax_log(self, x):
+        max_values, max_indices = torch.max(x, dim=-1, keepdim=True)
+        threshold_mask = (max_values >= 0)
+        mask = torch.zeros_like(x, dtype=torch.bool)
+        mask.scatter_(-1, max_indices, threshold_mask)
+
+        x_dequant = x.clone()
+        remaining_mask = ~mask
+        if remaining_mask.any():
+            x_remaining = x[remaining_mask]
+            x_dequant[remaining_mask] = self.quantizer(x_remaining)
+
+        x_dequant[mask] = x[mask]
+        self.inited = self.quantizer.inited
         return x_dequant
     

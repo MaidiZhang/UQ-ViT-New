@@ -4,18 +4,20 @@ from utils.build_model import MatMul
 from .quant_modules import QuantConv2d, QuantLinear, QuantMatMul, QuantLinear_no_b
 
 
-def quant_model(model, input_quant_params={}, weight_quant_params={}, attn_quantizer='demax', atq_percentile=95.0):
+def quant_model(model, input_quant_params={}, weight_quant_params={}, post_softmax_quantizer='demax',
+                atq_percentile=95.0, visual=False, visual_dir='attn_debug_outputs'):
 
     input_quant_params_matmul1 = deepcopy(input_quant_params)
     # post-softmax
     input_quant_params_matmul2 = deepcopy(input_quant_params)
-    input_quant_params_matmul2['attn_quantizer'] = attn_quantizer
+    input_quant_params_matmul2['post_softmax_quantizer'] = post_softmax_quantizer
     input_quant_params_matmul2['atq_percentile'] = atq_percentile
     # SimQuant
     input_quant_params_channel = deepcopy(input_quant_params)
     input_quant_params_channel['channel_wise'] = True
 
     module_dict={}
+    first_matmul2_visual = visual
     for name, m in model.named_modules():
         module_dict[name] = m
         idx = name.rfind('.')
@@ -61,9 +63,15 @@ def quant_model(model, input_quant_params={}, weight_quant_params={}, attn_quant
             # Matmul Layer
             idx = idx + 1 if idx != 0 else idx
             if 'matmul2' in name:
-                new_m = QuantMatMul(input_quant_params_matmul2)
+                new_m = QuantMatMul(
+                    input_quant_params_matmul2,
+                    name=name,
+                    visual=first_matmul2_visual,
+                    visual_dir=visual_dir
+                )
+                first_matmul2_visual = False
             else:
-                new_m = QuantMatMul(input_quant_params_matmul1)
+                new_m = QuantMatMul(input_quant_params_matmul1, name=name)
             setattr(father_module, name[idx:], new_m)
 
     return model
