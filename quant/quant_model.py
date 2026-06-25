@@ -17,7 +17,6 @@ def quant_model(model, input_quant_params={}, weight_quant_params={}, post_softm
     input_quant_params_channel['channel_wise'] = True
 
     module_dict={}
-    first_matmul2_visual = visual
     for name, m in model.named_modules():
         module_dict[name] = m
         idx = name.rfind('.')
@@ -66,10 +65,9 @@ def quant_model(model, input_quant_params={}, weight_quant_params={}, post_softm
                 new_m = QuantMatMul(
                     input_quant_params_matmul2,
                     name=name,
-                    visual=first_matmul2_visual,
+                    visual=visual,
                     visual_dir=visual_dir
                 )
-                first_matmul2_visual = False
             else:
                 new_m = QuantMatMul(input_quant_params_matmul1, name=name)
             setattr(father_module, name[idx:], new_m)

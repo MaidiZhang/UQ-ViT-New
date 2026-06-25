@@ -47,20 +47,28 @@ def _save_attn_diff_heatmap(before, after, output_dir, module_name, quantizer_na
 
     before = _select_heatmap_tensor(before)
     after = _select_heatmap_tensor(after)
-    diff = (after - before).abs()
+    abs_diff = (before - after).abs()
+    eps = torch.finfo(before.dtype).eps
+    rel_diff = abs_diff / before.abs().clamp_min(eps)
 
     os.makedirs(output_dir, exist_ok=True)
 
-    fig, ax = plt.subplots(1, 1, figsize=(5, 4), constrained_layout=True)
-    image = ax.imshow(diff.numpy(), cmap='magma')
-    ax.set_title('Abs diff')
-    ax.set_xticks([])
-    ax.set_yticks([])
-    fig.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
+    module_name = _safe_filename(module_name)
+    quantizer_name = _safe_filename(quantizer_name)
+    heatmaps = (
+        (abs_diff, 'Abs diff', '{}_{}_diff.png'.format(module_name, quantizer_name)),
+        (rel_diff, 'Relative diff', '{}_{}_relative_diff.png'.format(module_name, quantizer_name)),
+    )
 
-    filename = '{}_{}_diff.png'.format(_safe_filename(module_name), _safe_filename(quantizer_name))
-    fig.savefig(os.path.join(output_dir, filename), dpi=160)
-    plt.close(fig)
+    for value, title, filename in heatmaps:
+        fig, ax = plt.subplots(1, 1, figsize=(5, 4), constrained_layout=True)
+        image = ax.imshow(value.numpy(), cmap='magma')
+        ax.set_title(title)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        fig.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
+        fig.savefig(os.path.join(output_dir, filename), dpi=160)
+        plt.close(fig)
 
 
 def build_attn_score_quantizer(quantizer_name, input_quant_params):

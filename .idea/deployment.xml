@@ -20,21 +20,7 @@
       <paths name="zhangmengdi@192.10.84.96:22 password (3)">
         <serverdata>
           <mappings>
-            <mapping deploy="/home/users/zhangmengdi/Project/UQ-ViT-New/classification" local="$PROJECT_DIR$" />
-          </mappings>
-        </serverdata>
-      </paths>
-      <paths name="zhangmengdi@192.10.84.96:22 password (4)">
-        <serverdata>
-          <mappings>
-            <mapping local="$PROJECT_DIR$" web="/" />
-          </mappings>
-        </serverdata>
-      </paths>
-      <paths name="zhangmengdi@192.10.84.96:22 password (6)">
-        <serverdata>
-          <mappings>
-            <mapping local="$PROJECT_DIR$" web="/" />
+            <mapping deploy="/home/users/zhangmengdi/Project/UQ-ViT-New/classification" local="$PROJECT_DIR$" web="/" />
           </mappings>
         </serverdata>
       </paths>
