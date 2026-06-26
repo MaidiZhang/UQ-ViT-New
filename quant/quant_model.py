@@ -5,14 +5,13 @@ from .quant_modules import QuantConv2d, QuantLinear, QuantMatMul, QuantLinear_no
 
 
 def quant_model(model, input_quant_params={}, weight_quant_params={}, post_softmax_quantizer='demax',
-                atq_percentile=95.0, log_delta=None, visual=False, visual_dir='attn_debug_outputs'):
+                atq_percentile=95.0, visual=False, visual_dir='attn_debug_outputs'):
 
     input_quant_params_matmul1 = deepcopy(input_quant_params)
     # post-softmax
     input_quant_params_matmul2 = deepcopy(input_quant_params)
     input_quant_params_matmul2['post_softmax_quantizer'] = post_softmax_quantizer
     input_quant_params_matmul2['atq_percentile'] = atq_percentile
-    input_quant_params_matmul2['log_delta'] = log_delta
     # SimQuant
     input_quant_params_channel = deepcopy(input_quant_params)
     input_quant_params_channel['channel_wise'] = True

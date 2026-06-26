@@ -40,8 +40,6 @@ def get_args_parser():
                         help='quantizer for post-softmax attention scores')
     parser.add_argument('--attn-atq-percentile', default=95.0,
                         type=float, help='tail percentile used by ATQ attention quantizer')
-    parser.add_argument('--log-delta', default=1.00001, type=float,
-                        help='fixed delta for log attention quantizers')
     parser.add_argument('--visual', action='store_true',
                         help='save pre/post attention score quantization heatmaps to attn_debug_outputs')
 
@@ -127,7 +125,6 @@ def main():
         weight_quant_params=wq_params,
         post_softmax_quantizer=args.post_softmax_quantizer,
         atq_percentile=args.attn_atq_percentile,
-        log_delta=args.log_delta,
         visual=args.visual,
         visual_dir='attn_debug_outputs'
     )
