@@ -237,12 +237,13 @@ class UniformQuantizer(nn.Module):
 
 
 class BaseLogQuantizer(nn.Module):
-    def __init__(self, n_bits: int = 8, channel_wise: bool = False):
+    def __init__(self, n_bits: int = 8, channel_wise: bool = False, log_delta=None):
         super(BaseLogQuantizer, self).__init__()
         assert 2 <= n_bits <= 9, 'bitwidth not supported'
         self.n_bits = n_bits
         self.n_levels = 2 ** (self.n_bits - 1)
-        self.delta = None
+        self.delta = log_delta
+        self.log_delta = log_delta
         self.inited = False
         self.channel_wise = channel_wise
         self.bias = 0
@@ -257,7 +258,11 @@ class BaseLogQuantizer(nn.Module):
     def forward(self, x: torch.Tensor):
         if self.inited is False:
             self.bias_arr = bias_arr
-            self.delta, self.bias = self.init_quantization_scale(x)
+            if self.log_delta is None:
+                self.delta, self.bias = self.init_quantization_scale(x)
+            else:
+                self.delta = self.log_delta
+                self.bias = 0
             self.inited = True
 
         if self.do_search is True:
@@ -359,8 +364,8 @@ class LogSqrt2Quantizer(BaseLogQuantizer):
 
 
 class LogQurt2Quantizer(BaseLogQuantizer):
-    def __init__(self, n_bits: int = 8, channel_wise: bool = False):
-        super().__init__(n_bits, channel_wise)
+    def __init__(self, n_bits: int = 8, channel_wise: bool = False, log_delta=None):
+        super().__init__(n_bits, channel_wise, log_delta)
         self.factor = None
 
     def _init_factor(self, device, dtype):
@@ -392,7 +397,8 @@ class LogQurt2Quantizer(BaseLogQuantizer):
 
 
 class ATQ(nn.Module):
-    def __init__(self, n_bits: int = 8, channel_wise: bool = False, attn: bool = False, percentile: float = 95.0):
+    def __init__(self, n_bits: int = 8, channel_wise: bool = False, attn: bool = False,
+                 percentile: float = 95.0, log_delta=None):
         super(ATQ, self).__init__()
         assert 2 <= n_bits <= 8, 'bitwidth not supported'
         self.primary_n_bits = n_bits
@@ -402,8 +408,9 @@ class ATQ(nn.Module):
         self.channel_wise = channel_wise
         self.inited = False
         self.log_inited = False
-        self.log_primary = Log2Quantizer(self.primary_n_bits, self.channel_wise)
-        self.log_compensation = LogSqrt2Quantizer(self.compensation_n_bits, self.channel_wise)
+        self.log_delta = log_delta
+        self.log_primary = Log2Quantizer(self.primary_n_bits, self.channel_wise, log_delta=self.log_delta)
+        self.log_compensation = LogSqrt2Quantizer(self.compensation_n_bits, self.channel_wise, log_delta=self.log_delta)
         self.pct = percentile / 100
         self.threshold = None
         self.quantizer_arr = [Log2Quantizer, LogSqrt2Quantizer, LogQurt2Quantizer]
@@ -435,8 +442,8 @@ class ATQ(nn.Module):
             for j in range(3):
                 x_q = self.quantize(
                     x_clone,
-                    quantizer_arr[i](self.primary_n_bits, self.channel_wise),
-                    quantizer_arr[j](self.compensation_n_bits, self.channel_wise)
+                    quantizer_arr[i](self.primary_n_bits, self.channel_wise, log_delta=self.log_delta),
+                    quantizer_arr[j](self.compensation_n_bits, self.channel_wise, log_delta=self.log_delta)
                 )
                 score = lp_loss(x_clone, x_q, p=2, reduction='all')
                 if score < best_score:
@@ -450,8 +457,8 @@ class ATQ(nn.Module):
             self.log_inited = True
             i, j = self.init_base(x)
             self.log_primary, self.log_compensation = (
-                self.quantizer_arr[i](self.primary_n_bits, self.channel_wise),
-                self.quantizer_arr[j](self.compensation_n_bits, self.channel_wise)
+                self.quantizer_arr[i](self.primary_n_bits, self.channel_wise, log_delta=self.log_delta),
+                self.quantizer_arr[j](self.compensation_n_bits, self.channel_wise, log_delta=self.log_delta)
             )
             if self.do_search:
                 self.log_primary.set_bias_search(self.do_search, self.evo_rounds)
@@ -517,13 +524,13 @@ class UniformQuantizer_DeMax(nn.Module):
 
 
 class DeMaxLog(nn.Module):
-    def __init__(self, n_bits: int = 8, channel_wise: bool = False):
+    def __init__(self, n_bits: int = 8, channel_wise: bool = False, log_delta=None):
         super(DeMaxLog, self).__init__()
         assert 2 <= n_bits <= 8, 'bitwidth not supported'
         self.n_bits = n_bits
         self.channel_wise = channel_wise
         self.inited = False
-        self.quantizer = Log2Quantizer(n_bits=self.n_bits, channel_wise=False)
+        self.quantizer = Log2Quantizer(n_bits=self.n_bits, channel_wise=False, log_delta=log_delta)
 
     def forward(self, x: torch.Tensor, x1=None):
         return self.init_quantization_demax_log(x)

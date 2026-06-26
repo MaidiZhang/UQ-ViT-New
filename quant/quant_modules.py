@@ -24,6 +24,7 @@ def _strip_attn_quant_params(input_quant_params):
     quant_params.pop('post_softmax_quantizer', None)
     quant_params.pop('demax_quant', None)
     quant_params.pop('atq_percentile', None)
+    quant_params.pop('log_delta', None)
     quant_params.pop('visual', None)
     quant_params.pop('visual_dir', None)
     return quant_params
@@ -75,6 +76,7 @@ def build_attn_score_quantizer(quantizer_name, input_quant_params):
     quantizer_name = quantizer_name.lower()
     quant_params = _strip_attn_quant_params(input_quant_params)
     atq_percentile = input_quant_params.get('atq_percentile', 95.0)
+    log_delta = input_quant_params.get('log_delta', None)
 
     if quantizer_name == "no":
         return None
@@ -83,15 +85,15 @@ def build_attn_score_quantizer(quantizer_name, input_quant_params):
     if quantizer_name == "demax":
         return UniformQuantizer_DeMax(**quant_params)
     if quantizer_name == "demaxlog":
-        return DeMaxLog(**quant_params)
+        return DeMaxLog(**quant_params, log_delta=log_delta)
     if quantizer_name == "log2":
-        return Log2Quantizer(**quant_params)
+        return Log2Quantizer(**quant_params, log_delta=log_delta)
     if quantizer_name == "logsqrt2":
-        return LogSqrt2Quantizer(**quant_params)
+        return LogSqrt2Quantizer(**quant_params, log_delta=log_delta)
     if quantizer_name == "logqurt2":
-        return LogQurt2Quantizer(**quant_params)
+        return LogQurt2Quantizer(**quant_params, log_delta=log_delta)
     if quantizer_name == "atq":
-        return ATQ(**quant_params, attn=True, percentile=atq_percentile)
+        return ATQ(**quant_params, attn=True, percentile=atq_percentile, log_delta=log_delta)
 
     raise ValueError(
         "Unsupported attention score quantizer '{}'. Choose from {}.".format(
