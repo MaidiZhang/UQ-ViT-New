@@ -315,15 +315,31 @@ class BaseLogQuantizer(nn.Module):
                     cur_bias = bias
         return delta, cur_bias
 
-    def init_quantization_scale_matmul(self, x: torch.Tensor, v: torch.Tensor, v_q: torch.Tensor):
+    def init_quantization_scale_matmul(self, x: torch.Tensor, v=None, v_q=None, search_k=None):
         cur_bias = 0
         x_clone = x.detach()
-        v_clone = v.detach()
-        v_q_clone = v_q.detach()
-        output = x_clone @ v_clone
-        delta = x_clone.abs().max()
+        delta_candidates = None
+        if search_k is not None:
+            delta_candidates = [x_clone.new_tensor(0.5)]
+            for k in range(1, search_k + 1):
+                step = 2.0 ** (-k)
+                for candidate in (0.5 - step, 0.5 + step):
+                    if candidate != 0:
+                        delta_candidates.append(x_clone.new_tensor(candidate))
+            delta = delta_candidates[0]
+        else:
+            delta = x_clone.abs().max()
         x_q = self.quantize(x_clone, delta, cur_bias)
-        best_score = lp_loss(output, x_q @ v_q_clone, p=2, reduction='all')
+        best_score = lp_loss(x_clone, x_q, p=2, reduction='all')
+
+        if search_k is not None:
+            for new_delta in delta_candidates[1:]:
+                x_q = self.quantize(x_clone, new_delta, cur_bias)
+                score = lp_loss(x_clone, x_q, p=2, reduction='all')
+                if score < best_score:
+                    best_score = score
+                    delta = new_delta
+            return delta, cur_bias
 
         for pct in [0.999, 0.9999, 0.99999]:
             for bias in bias_arr:
@@ -335,7 +351,7 @@ class BaseLogQuantizer(nn.Module):
                         device=x_clone.device,
                         dtype=torch.float32)
                 x_q = self.quantize(x_clone, new_delta, bias)
-                score = lp_loss(output, x_q @ v_q_clone, p=2, reduction='all')
+                score = lp_loss(x_clone, x_q, p=2, reduction='all')
                 if score < best_score:
                     best_score = score
                     delta = new_delta

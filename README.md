@@ -7,7 +7,7 @@ Below are instructions for reproducing the classification results of UQ-ViT.
 - You can quantize and evaluate a single model using the following command:
 
 ```bash
-python test.py [--model] [--dataset] [--w_bits] [--a_bits] [--post-softmax-quantizer] [--attn-atq-percentile] [--visual]
+python test.py [--model] [--dataset] [--w_bits] [--a_bits] [--post-softmax-quantizer] [--attn-atq-percentile] [--log-delta-search-K] [--visual]
 
 optional arguments:
 --model: Model architecture, the choises can be: 
@@ -20,6 +20,7 @@ optional arguments:
     Default: demax.
 --attn-atq-percentile: Tail percentile used by ATQ residual compensation.
     This argument is only used when `--post-softmax-quantizer atq`, default=95.0.
+--log-delta-search-K: Search Log2 attention delta from `0.5` and nonzero candidates `0.5 +/- 2^(-k)`, where k=1..K.
 
 --visual: Save full-precision attention score heatmaps plus absolute and relative quantization error heatmaps for all blocks to `attn_debug_outputs`.
 ```
@@ -46,6 +47,12 @@ python test.py --model deit_small --dataset <YOUR_DATA_DIR> --post-softmax-quant
 
 ```bash
 python test.py --model deit_small --dataset <YOUR_DATA_DIR> --post-softmax-quantizer log2
+```
+
+- Example: Quantize post-softmax attention scores with `Log2Quantizer` and search delta from `0.5` plus nonzero `0.5 +/- 2^(-k)`, k=1..3:
+
+```bash
+python test.py --model deit_small --dataset <YOUR_DATA_DIR> --post-softmax-quantizer log2 --log-delta-search-K 3
 ```
 
 - Example: Keep each attention-score row maximum and quantize the remaining values with `Log2Quantizer`:

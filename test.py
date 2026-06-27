@@ -40,6 +40,8 @@ def get_args_parser():
                         help='quantizer for post-softmax attention scores')
     parser.add_argument('--attn-atq-percentile', default=95.0,
                         type=float, help='tail percentile used by ATQ attention quantizer')
+    parser.add_argument('--log-delta-search-K', default=None, type=int,
+                        help='search log2 attention delta from 0.5 and nonzero candidates 0.5 +/- 2^(-k), k=1..K')
     parser.add_argument('--visual', action='store_true',
                         help='save pre/post attention score quantization heatmaps to attn_debug_outputs')
 
@@ -118,6 +120,8 @@ def set_fp_matmul2_inputs(q_model, fp_matmul2_inputs):
 
 def main():
     print(args)
+    if args.log_delta_search_K is not None and args.log_delta_search_K < 1:
+        raise ValueError("--log-delta-search-K must be a positive integer")
     seed(args.seed)
 
     model_zoo = {
@@ -159,6 +163,7 @@ def main():
         weight_quant_params=wq_params,
         post_softmax_quantizer=args.post_softmax_quantizer,
         atq_percentile=args.attn_atq_percentile,
+        log_delta_search_k=args.log_delta_search_K,
         visual=args.visual,
         visual_dir='attn_debug_outputs'
     )

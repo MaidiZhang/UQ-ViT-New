@@ -25,6 +25,7 @@ def _strip_attn_quant_params(input_quant_params):
     quant_params.pop('post_softmax_quantizer', None)
     quant_params.pop('demax_quant', None)
     quant_params.pop('atq_percentile', None)
+    quant_params.pop('log_delta_search_k', None)
     quant_params.pop('visual', None)
     quant_params.pop('visual_dir', None)
     return quant_params
@@ -64,7 +65,7 @@ def _save_attn_diff_heatmap(fp_attn, quant_attn, output_dir, module_name, quanti
 
     for value, title, filename in heatmaps:
         fig, ax = plt.subplots(1, 1, figsize=(5, 4), constrained_layout=True)
-        image = ax.imshow(value.numpy(), cmap='magma')
+        image = ax.imshow(value.numpy(), cmap='viridis')
         ax.set_title(title)
         ax.set_xticks([])
         ax.set_yticks([])
@@ -412,6 +413,7 @@ class QuantMatMul(nn.Module):
         self.use_quantizer_A = post_softmax_quantizer != 'no'
         self.use_input_quant = False
         self.name = name
+        self.log_delta_search_k = input_quant_params_matmul.get('log_delta_search_k', None)
         self.post_softmax_quantizer = post_softmax_quantizer if post_softmax_quantizer is not None else 'uniform'
         self.visual = visual
         self.visual_dir = visual_dir
@@ -441,19 +443,20 @@ class QuantMatMul(nn.Module):
             if  self.use_quantizer_A:
                 A_before_quant = A
                 fp_attn_A = self.fp_attn_A
-                B_quantized = False
                 if self.post_softmax_quantizer == 'log2' and not self.quantizer_A.inited:
-                    B = self.quantizer_B(B)
-                    B_quantized = True
                     target_A = fp_attn_A.to(device=A.device, dtype=A.dtype) if fp_attn_A is not None else A
-                    target_V = self.fp_attn_V.to(device=B.device, dtype=B.dtype) if self.fp_attn_V is not None else B
                     self.quantizer_A.bias_arr = bias_arr
                     self.quantizer_A.delta, self.quantizer_A.bias = (
-                        self.quantizer_A.init_quantization_scale_matmul(target_A, target_V, B)
+                        self.quantizer_A.init_quantization_scale_matmul(
+                            target_A,
+                            None,
+                            None,
+                            search_k=self.log_delta_search_k,
+                        )
                     )
                     self.quantizer_A.inited = True
                     self.fp_attn_V = None
-                    del target_A, target_V
+                    del target_A
                 A = self.quantizer_A(A)
                 if self.post_softmax_quantizer == 'log2' and not self.log_delta_printed:
                     delta = self.quantizer_A.delta
@@ -474,8 +477,7 @@ class QuantMatMul(nn.Module):
                     self.visual_saved = True
                 self.fp_attn_A = None
                 self.fp_attn_V = None
-                if not B_quantized:
-                    B = self.quantizer_B(B)
+                B = self.quantizer_B(B)
             else:
                 A = A
                 B = self.quantizer_B(B)
