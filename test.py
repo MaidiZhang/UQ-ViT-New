@@ -82,6 +82,40 @@ def search_alph(alph_values, child_module, input_data, output_data, name, search
         for module in modules:
             set_initquant_state(module, True)
 
+
+def collect_fp_matmul2_inputs(model, data):
+    matmul2_inputs = []
+    handles = []
+
+    def save_matmul2_input(module, input_batch, output_batch):
+        A, V = input_batch
+        matmul2_inputs.append((A.detach().cpu(), V.detach().cpu()))
+
+    for name, module in model.named_modules():
+        if name.endswith('matmul2'):
+            handles.append(module.register_forward_hook(save_matmul2_input))
+
+    with torch.inference_mode():
+        _ = model(data)
+
+    for handle in handles:
+        handle.remove()
+
+    torch.cuda.empty_cache()
+    return matmul2_inputs
+
+
+def set_fp_matmul2_inputs(q_model, fp_matmul2_inputs):
+    fp_iter = iter(fp_matmul2_inputs)
+    bound = 0
+    for name, module in q_model.named_modules():
+        if name.endswith('matmul2') and hasattr(module, 'set_fp_attn_inputs'):
+            A, V = next(fp_iter)
+            module.set_fp_attn_inputs(A, V)
+            bound += 1
+    if bound != len(fp_matmul2_inputs):
+        raise RuntimeError("Bound {} fp matmul2 inputs, but collected {}.".format(bound, len(fp_matmul2_inputs)))
+
 def main():
     print(args)
     seed(args.seed)
@@ -193,6 +227,9 @@ def main():
     with torch.inference_mode():
         for calib_data in tqdm(calib_dataset, desc="Calibration Progress", unit="batch"):
             calib_data = calib_data[0].to(device)
+            fp_matmul2_inputs = collect_fp_matmul2_inputs(model, calib_data)
+            set_fp_matmul2_inputs(q_model, fp_matmul2_inputs)
+            del fp_matmul2_inputs
             _ = q_model(calib_data)
             break
     set_quant_state(q_model, input_quant=True, weight_quant=True)

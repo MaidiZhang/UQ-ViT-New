@@ -315,6 +315,33 @@ class BaseLogQuantizer(nn.Module):
                     cur_bias = bias
         return delta, cur_bias
 
+    def init_quantization_scale_matmul(self, x: torch.Tensor, v: torch.Tensor, v_q: torch.Tensor):
+        cur_bias = 0
+        x_clone = x.detach()
+        v_clone = v.detach()
+        v_q_clone = v_q.detach()
+        output = x_clone @ v_clone
+        delta = x_clone.abs().max()
+        x_q = self.quantize(x_clone, delta, cur_bias)
+        best_score = lp_loss(output, x_q @ v_q_clone, p=2, reduction='all')
+
+        for pct in [0.999, 0.9999, 0.99999]:
+            for bias in bias_arr:
+                try:
+                    new_delta = torch.quantile((x_clone.abs() + bias).reshape(-1), pct)
+                except RuntimeError:
+                    new_delta = torch.tensor(np.percentile(
+                        (x_clone.abs() + bias).reshape(-1).cpu(), pct * 100),
+                        device=x_clone.device,
+                        dtype=torch.float32)
+                x_q = self.quantize(x_clone, new_delta, bias)
+                score = lp_loss(output, x_q @ v_q_clone, p=2, reduction='all')
+                if score < best_score:
+                    best_score = score
+                    delta = new_delta
+                    cur_bias = bias
+        return delta, cur_bias
+
     def quantize(self, x, delta, bias):
         raise NotImplementedError("Subclasses must implement quantize method")
 

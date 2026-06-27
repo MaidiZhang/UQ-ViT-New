@@ -21,7 +21,7 @@ optional arguments:
 --attn-atq-percentile: Tail percentile used by ATQ residual compensation.
     This argument is only used when `--post-softmax-quantizer atq`, default=95.0.
 
---visual: Save attention score absolute and relative quantization error heatmaps for all blocks to `attn_debug_outputs`.
+--visual: Save full-precision attention score heatmaps plus absolute and relative quantization error heatmaps for all blocks to `attn_debug_outputs`.
 ```
 
 - Example: Quantize *DeiT-S* at W4/A4 precision:

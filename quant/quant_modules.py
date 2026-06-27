@@ -12,6 +12,7 @@ from .quantizer import (
     LogSqrt2Quantizer,
     UniformQuantizer_DeMax,
     UniformQuantizer,
+    bias_arr,
 )
 
 GELU_MIN =  -0.16997122764587402
@@ -40,22 +41,23 @@ def _select_heatmap_tensor(x):
     return x
 
 
-def _save_attn_diff_heatmap(before, after, output_dir, module_name, quantizer_name):
+def _save_attn_diff_heatmap(fp_attn, quant_attn, output_dir, module_name, quantizer_name):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
 
-    before = _select_heatmap_tensor(before)
-    after = _select_heatmap_tensor(after)
-    abs_diff = (before - after).abs()
-    eps = torch.finfo(before.dtype).eps
-    rel_diff = abs_diff / before.abs().clamp_min(eps)
+    fp_attn = _select_heatmap_tensor(fp_attn)
+    quant_attn = _select_heatmap_tensor(quant_attn)
+    abs_diff = (fp_attn - quant_attn).abs()
+    eps = torch.finfo(fp_attn.dtype).eps
+    rel_diff = abs_diff / fp_attn.abs().clamp_min(eps)
 
     os.makedirs(output_dir, exist_ok=True)
 
     module_name = _safe_filename(module_name)
     quantizer_name = _safe_filename(quantizer_name)
     heatmaps = (
+        (fp_attn, 'FP attention', '{}_{}_fp_attn.png'.format(module_name, quantizer_name)),
         (abs_diff, 'Abs diff', '{}_{}_diff.png'.format(module_name, quantizer_name)),
         (rel_diff, 'Relative diff', '{}_{}_relative_diff.png'.format(module_name, quantizer_name)),
     )
@@ -414,6 +416,9 @@ class QuantMatMul(nn.Module):
         self.visual = visual
         self.visual_dir = visual_dir
         self.visual_saved = False
+        self.log_delta_printed = False
+        self.fp_attn_A = None
+        self.fp_attn_V = None
 
     def __repr__(self):
         s = super(QuantMatMul, self).__repr__()
@@ -427,21 +432,50 @@ class QuantMatMul(nn.Module):
         _set_quantizer_init_state(self.quantizer_A, inited)
         _set_quantizer_init_state(self.quantizer_B, inited)
 
+    def set_fp_attn_inputs(self, A, V):
+        self.fp_attn_A = A.detach()
+        self.fp_attn_V = V.detach()
+
     def forward(self, A, B):
         if self.use_input_quant:
             if  self.use_quantizer_A:
                 A_before_quant = A
+                fp_attn_A = self.fp_attn_A
+                B_quantized = False
+                if self.post_softmax_quantizer == 'log2' and not self.quantizer_A.inited:
+                    B = self.quantizer_B(B)
+                    B_quantized = True
+                    target_A = fp_attn_A.to(device=A.device, dtype=A.dtype) if fp_attn_A is not None else A
+                    target_V = self.fp_attn_V.to(device=B.device, dtype=B.dtype) if self.fp_attn_V is not None else B
+                    self.quantizer_A.bias_arr = bias_arr
+                    self.quantizer_A.delta, self.quantizer_A.bias = (
+                        self.quantizer_A.init_quantization_scale_matmul(target_A, target_V, B)
+                    )
+                    self.quantizer_A.inited = True
+                    self.fp_attn_V = None
+                    del target_A, target_V
                 A = self.quantizer_A(A)
+                if self.post_softmax_quantizer == 'log2' and not self.log_delta_printed:
+                    delta = self.quantizer_A.delta
+                    if torch.is_tensor(delta):
+                        delta = delta.detach().float().cpu()
+                        if delta.numel() == 1:
+                            delta = delta.item()
+                    print("{} Log2Quantizer delta: {}".format(self.name, delta))
+                    self.log_delta_printed = True
                 if self.visual and not self.visual_saved:
                     _save_attn_diff_heatmap(
-                        A_before_quant,
+                        fp_attn_A if fp_attn_A is not None else A_before_quant,
                         A,
                         self.visual_dir,
                         self.name,
                         self.post_softmax_quantizer,
                     )
                     self.visual_saved = True
-                B = self.quantizer_B(B)
+                self.fp_attn_A = None
+                self.fp_attn_V = None
+                if not B_quantized:
+                    B = self.quantizer_B(B)
             else:
                 A = A
                 B = self.quantizer_B(B)
