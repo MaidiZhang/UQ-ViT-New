@@ -1,6 +1,8 @@
 import copy
 import argparse
 import time
+from pickle import FALSE
+
 import torch
 import torch.nn as nn
 from quant import *
@@ -118,6 +120,57 @@ def set_fp_matmul2_inputs(q_model, fp_matmul2_inputs):
     if bound != len(fp_matmul2_inputs):
         raise RuntimeError("Bound {} fp matmul2 inputs, but collected {}.".format(bound, len(fp_matmul2_inputs)))
 
+
+def apply_layernorm_reparameterization(q_model, model_name):
+    module_dict = {}
+    q_model_slice = q_model.layers if 'swin' in model_name else q_model.blocks
+
+    for name, module in q_model_slice.named_modules():
+        module_dict[name] = module
+        if not isinstance(module, nn.LayerNorm):
+            continue
+
+        idx = name.rfind('.')
+        father_name = name[:idx] if idx != -1 else ''
+        if father_name not in module_dict:
+            raise RuntimeError("father module {} not found".format(father_name))
+        father_module = module_dict[father_name]
+
+        if 'norm1' in name:
+            next_module = father_module.attn.qkv
+        elif 'norm2' in name:
+            next_module = father_module.mlp.fc1
+        else:
+            next_module = father_module.reduction
+
+        act_delta = next_module.input_quantizer.delta.reshape(-1)
+        act_zero_point = next_module.input_quantizer.zero_point.reshape(-1)
+        act_min = -act_zero_point * act_delta
+
+        target_delta = torch.mean(act_delta)
+        target_zero_point = torch.mean(act_zero_point)
+        target_min = -target_zero_point * target_delta
+
+        r = act_delta / target_delta
+        b = act_min / r - target_min
+
+        module.weight.data = module.weight.data / r
+        module.bias.data = module.bias.data / r - b
+
+        next_module.weight.data = next_module.weight.data * r
+        bias_compensation = torch.mm(next_module.weight.data, b.reshape(-1, 1)).reshape(-1)
+        if next_module.bias is not None:
+            next_module.bias.data = next_module.bias.data + bias_compensation
+        else:
+            next_module.bias = nn.Parameter(torch.empty(next_module.out_features, device=b.device))
+            next_module.bias.data = bias_compensation
+
+        next_module.input_quantizer.channel_wise = False
+        next_module.input_quantizer.delta = target_delta
+        next_module.input_quantizer.zero_point = target_zero_point
+        next_module.weight_quantizer.inited = False
+
+
 def main():
     print(args)
     if args.log_delta_search_K is not None and args.log_delta_search_K < 1:
@@ -226,15 +279,20 @@ def main():
             elif getattr(fp_module, name, None) is not None:
                 recon_model(child_module, getattr(fp_module, name), name) 
 
-    set_quant_state(q_model, input_quant=False, weight_quant=False)
-    #recon_model(q_model, model)
+    set_quant_state(q_model, input_quant=True, weight_quant=True)
+    with torch.inference_mode():
+        calib_data = calib_dataset[0][0].to(device)
+        fp_matmul2_inputs = collect_fp_matmul2_inputs(model, calib_data)
+        set_fp_matmul2_inputs(q_model, fp_matmul2_inputs)
+        del fp_matmul2_inputs
+        _ = q_model(calib_data)
+
+    apply_layernorm_reparameterization(q_model, args.model)
+
     set_quant_state(q_model, input_quant=True, weight_quant=True)
     with torch.inference_mode():
         for calib_data in tqdm(calib_dataset, desc="Calibration Progress", unit="batch"):
             calib_data = calib_data[0].to(device)
-            fp_matmul2_inputs = collect_fp_matmul2_inputs(model, calib_data)
-            set_fp_matmul2_inputs(q_model, fp_matmul2_inputs)
-            del fp_matmul2_inputs
             _ = q_model(calib_data)
             break
     set_quant_state(q_model, input_quant=True, weight_quant=True)
