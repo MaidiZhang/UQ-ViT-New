@@ -114,6 +114,88 @@ def _set_quantizer_init_state(quantizer, inited=False):
             if sub_quantizer is not None:
                 _set_quantizer_init_state(sub_quantizer, inited)
 
+
+def _factor_pair(n):
+    left = int(n ** 0.5)
+    while left > 1:
+        if n % left == 0:
+            return left, n // left
+        left -= 1
+    return 1, n
+
+
+def _kron_matmul(x, left, right):
+    init_shape = x.shape
+    x = x.reshape(-1, left.shape[0], right.shape[0])
+    x = torch.matmul(x, right)
+    x = torch.matmul(left.t(), x)
+    return x.reshape(init_shape)
+
+
+class KronAffineTransform(nn.Module):
+    def __init__(self, size, use_shift=True, eps=1e-5):
+        super(KronAffineTransform, self).__init__()
+        left_size, right_size = _factor_pair(size)
+        self.left = nn.Parameter(torch.eye(left_size, dtype=torch.float32))
+        self.right = nn.Parameter(torch.eye(right_size, dtype=torch.float32))
+        self.shift = nn.Parameter(torch.zeros(size, dtype=torch.float32), requires_grad=use_shift)
+        self.use_shift = use_shift
+        self.eps = eps
+        self._eval_mode = False
+
+    def _matrix_pair(self, inv_t=False, device=None, dtype=None):
+        if self._eval_mode:
+            left = self.left_inv_t if inv_t else self.left_matrix
+            right = self.right_inv_t if inv_t else self.right_matrix
+        elif inv_t:
+            left_eye = torch.eye(self.left.shape[0], device=self.left.device, dtype=torch.float32)
+            right_eye = torch.eye(self.right.shape[0], device=self.right.device, dtype=torch.float32)
+            left = torch.linalg.inv(self.left.float() + self.eps * left_eye).t()
+            right = torch.linalg.inv(self.right.float() + self.eps * right_eye).t()
+        else:
+            left = self.left
+            right = self.right
+        if device is not None or dtype is not None:
+            left = left.to(device=device, dtype=dtype)
+            right = right.to(device=device, dtype=dtype)
+        return left, right
+
+    def forward(self, x):
+        left, right = self._matrix_pair(device=x.device, dtype=x.dtype)
+        x = _kron_matmul(x, left, right)
+        if self.use_shift:
+            x = x + self.shift.to(device=x.device, dtype=x.dtype)
+        return x
+
+    def transform_weight(self, weight):
+        left, right = self._matrix_pair(inv_t=True, device=weight.device, dtype=weight.dtype)
+        return _kron_matmul(weight, left, right)
+
+    def transform_bias(self, bias, transformed_weight):
+        if not self.use_shift:
+            return bias
+        compensation = torch.matmul(
+            self.shift.to(device=transformed_weight.device, dtype=transformed_weight.dtype),
+            transformed_weight.t()
+        )
+        if bias is None:
+            return -compensation
+        return bias - compensation.to(device=bias.device, dtype=bias.dtype)
+
+    def to_eval_mode(self):
+        if self._eval_mode:
+            return
+        left = self.left.detach().float()
+        right = self.right.detach().float()
+        left_eye = torch.eye(left.shape[0], device=left.device, dtype=left.dtype)
+        right_eye = torch.eye(right.shape[0], device=right.device, dtype=right.dtype)
+        self.left_matrix = nn.Parameter(left, requires_grad=False)
+        self.right_matrix = nn.Parameter(right, requires_grad=False)
+        self.left_inv_t = nn.Parameter(torch.linalg.inv(left + self.eps * left_eye).t(), requires_grad=False)
+        self.right_inv_t = nn.Parameter(torch.linalg.inv(right + self.eps * right_eye).t(), requires_grad=False)
+        del self.left, self.right
+        self._eval_mode = True
+
 class QuantConv2d(nn.Conv2d):
     """
     Class to quantize weights of given convolutional layer
@@ -194,11 +276,14 @@ class QuantLinear(nn.Linear):
                  out_features,
                  input_quant_params={},
                  weight_quant_params={},
-                 norm_quant = False):
+                 norm_quant = False,
+                 flat_quant = False):
         super(QuantLinear, self).__init__(in_features, out_features)
         self.input_quantizer = UniformQuantizer(**input_quant_params)
         self.weight_quantizer = UniformQuantizer(**weight_quant_params)
         self.weight_quantizer_gelu = UniformQuantizer(**weight_quant_params)
+        self.flat_transform = KronAffineTransform(in_features) if flat_quant else None
+        self.use_flat_transform = flat_quant
         if norm_quant:
             self.input_quantizer_obs = UniformQuantizer(**input_quant_params)
             obsever_quant_params = deepcopy(weight_quant_params)
@@ -227,11 +312,40 @@ class QuantLinear(nn.Linear):
         self.input_quantizer.inited= inited
         self.weight_quantizer.inited = inited
 
+    def set_flat_transform_state(self, enabled=True):
+        self.use_flat_transform = enabled and self.flat_transform is not None
+        self.set_initquant_state(False)
+
+    def reparameterize_flat_transform(self):
+        if self.flat_transform is None:
+            return
+        with torch.no_grad():
+            transformed_weight = self.flat_transform.transform_weight(self.weight.data)
+            transformed_bias = self.flat_transform.transform_bias(
+                self.bias.data if self.bias is not None else None,
+                transformed_weight
+            )
+            self.weight.data = transformed_weight.to(self.weight.data)
+            if transformed_bias is not None:
+                if self.bias is None:
+                    self.bias = nn.Parameter(transformed_bias.to(self.weight.device, self.weight.dtype))
+                else:
+                    self.bias.data = transformed_bias.to(self.bias.data)
+        self.use_flat_transform = False
+        self.flat_transform.to_eval_mode()
+        self.set_initquant_state(False)
 
     def forward(self, x):
         """
         using quantized weights to forward input x
         """
+
+        w = self.weight
+        bias = self.bias
+        if self.use_flat_transform and self.flat_transform is not None:
+            x = self.flat_transform(x)
+            w = self.flat_transform.transform_weight(self.weight)
+            bias = self.flat_transform.transform_bias(self.bias, w)
 
         if self.use_input_quant:
 
@@ -240,7 +354,7 @@ class QuantLinear(nn.Linear):
                     raise NotImplementedError
                 if self.input_quantizer.inited == False:
 
-                    _ = self.observer(self.weight.data.transpose(0,1).contiguous()) if self.observer.inited == False else None
+                    _ = self.observer(w.data.transpose(0,1).contiguous()) if self.observer.inited == False else None
                     weight_delta = self.observer.delta.reshape(-1)
                     weight_delta = weight_delta / torch.mean(weight_delta)
                     _ = self.input_quantizer_obs(x) if self.input_quantizer_obs.inited == False else None
@@ -258,15 +372,15 @@ class QuantLinear(nn.Linear):
                     self.b = torch.zeros_like(self.b).to(x.device) if self.alph == -1 else self.b
                     self.input_quantizer.delta = target_delta
                     self.input_quantizer.zero_point = target_zero_point
-                    bias = torch.mm(self.weight * self.r.reshape(-1), self.b.reshape(-1,1)).reshape(-1)
-                    self.bias_x = bias
+                    bias_x = torch.mm(w * self.r.reshape(-1), self.b.reshape(-1,1)).reshape(-1)
+                    self.bias_x = bias_x
                     self.input_quantizer.inited = True if self.alph == 0  else False
                     self.input_quantizer.inited =  False
                     self.input_quantizer.channel_wise = False
                     self.weight_quantizer.inited = False
 
                 x = self.input_quantizer(x/self.r - self.b)
-                w = self.weight_quantizer(self.weight*self.r.reshape(-1))
+                w = self.weight_quantizer(w*self.r.reshape(-1))
             else:
                 x = self.input_quantizer(x)
 
@@ -276,12 +390,13 @@ class QuantLinear(nn.Linear):
                 w
             except NameError:
                 if self.norm_quant:
-                    w = self.weight_quantizer(self.weight*self.r.reshape(-1))
+                    w = self.weight_quantizer(w*self.r.reshape(-1))
                 else:
-                    w = self.weight_quantizer(self.weight)
+                    w = self.weight_quantizer(w)
         else:
-            w = self.weight  
-        out = F.linear(x, weight=w, bias=self.bias.data + self.bias_x) if self.bias is not None else F.linear(x, weight=w, bias=torch.tensor(self.bias_x, dtype=torch.float32).to(x.device))
+            w = w
+        out_bias = bias + self.bias_x if bias is not None else torch.tensor(self.bias_x, dtype=torch.float32).to(x.device)
+        out = F.linear(x, weight=w, bias=out_bias)
         return out
         
 class QuantLinear_no_b(nn.Linear):
@@ -294,12 +409,15 @@ class QuantLinear_no_b(nn.Linear):
                  out_features,
                  input_quant_params={},
                  weight_quant_params={},
-                 norm_quant = False):
+                 norm_quant = False,
+                 flat_quant = False):
         super(QuantLinear_no_b, self).__init__(in_features, out_features)
 
         self.input_quantizer = UniformQuantizer(**input_quant_params)
         self.weight_quantizer = UniformQuantizer(**weight_quant_params)
         self.weight_quantizer_gelu = UniformQuantizer(**weight_quant_params)
+        self.flat_transform = KronAffineTransform(in_features) if flat_quant else None
+        self.use_flat_transform = flat_quant
         if norm_quant:
             obsever_quant_params = deepcopy(input_quant_params)
             self.input_quantizer_obs = UniformQuantizer(**obsever_quant_params)
@@ -327,11 +445,40 @@ class QuantLinear_no_b(nn.Linear):
         self.input_quantizer.inited= inited
         self.weight_quantizer.inited = inited
 
+    def set_flat_transform_state(self, enabled=True):
+        self.use_flat_transform = enabled and self.flat_transform is not None
+        self.set_initquant_state(False)
+
+    def reparameterize_flat_transform(self):
+        if self.flat_transform is None:
+            return
+        with torch.no_grad():
+            transformed_weight = self.flat_transform.transform_weight(self.weight.data)
+            transformed_bias = self.flat_transform.transform_bias(
+                self.bias.data if self.bias is not None else None,
+                transformed_weight
+            )
+            self.weight.data = transformed_weight.to(self.weight.data)
+            if transformed_bias is not None:
+                if self.bias is None:
+                    self.bias = nn.Parameter(transformed_bias.to(self.weight.device, self.weight.dtype))
+                else:
+                    self.bias.data = transformed_bias.to(self.bias.data)
+        self.use_flat_transform = False
+        self.flat_transform.to_eval_mode()
+        self.set_initquant_state(False)
 
     def forward(self, x):
         """
         using quantized weights to forward input x
         """
+
+        w = self.weight
+        bias = self.bias
+        if self.use_flat_transform and self.flat_transform is not None:
+            x = self.flat_transform(x)
+            w = self.flat_transform.transform_weight(self.weight)
+            bias = self.flat_transform.transform_bias(self.bias, w)
 
         if self.use_input_quant:
 
@@ -344,7 +491,7 @@ class QuantLinear_no_b(nn.Linear):
                         self.b = 0
                         self.bias_x = 0
                     else:
-                        _ = self.observer(self.weight.data.transpose(0,1).contiguous()) if self.observer.inited == False else None
+                        _ = self.observer(w.data.transpose(0,1).contiguous()) if self.observer.inited == False else None
                         weight_delta = self.observer.delta.reshape(-1)
                         weight_delta = weight_delta / torch.mean(weight_delta)
                         if self.input_quantizer_obs.n_bits == 6:
@@ -371,7 +518,7 @@ class QuantLinear_no_b(nn.Linear):
                 else:  
                     x = x/self.r - self.b
                     x = self.input_quantizer(x)
-                    w = self.weight_quantizer(self.weight*self.r.reshape(-1))
+                    w = self.weight_quantizer(w*self.r.reshape(-1))
  
             else:
                 x = self.input_quantizer(x)
@@ -381,12 +528,13 @@ class QuantLinear_no_b(nn.Linear):
                 w
             except NameError:
                 if self.norm_quant:
-                    w = self.weight_quantizer(self.weight*self.r.reshape(-1))
+                    w = self.weight_quantizer(w*self.r.reshape(-1))
                 else:
-                    w = self.weight_quantizer(self.weight)
+                    w = self.weight_quantizer(w)
         else:
-            w = self.weight  
-        out = F.linear(x, weight=w, bias=self.bias.data + self.bias_x) if self.bias is not None else F.linear(x, weight=w, bias=torch.tensor(self.bias_x, dtype=torch.float32).to(x.device))
+            w = w
+        out_bias = bias + self.bias_x if bias is not None else torch.tensor(self.bias_x, dtype=torch.float32).to(x.device)
+        out = F.linear(x, weight=w, bias=out_bias)
         return out
     
 class QuantMatMul(nn.Module):

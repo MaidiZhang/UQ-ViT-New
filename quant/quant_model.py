@@ -5,7 +5,8 @@ from .quant_modules import QuantConv2d, QuantLinear, QuantMatMul, QuantLinear_no
 
 
 def quant_model(model, input_quant_params={}, weight_quant_params={}, post_softmax_quantizer='demax',
-                atq_percentile=95.0, log_delta_search_k=None, visual=False, visual_dir='attn_debug_outputs'):
+                atq_percentile=95.0, log_delta_search_k=None, visual=False, visual_dir='attn_debug_outputs',
+                flat_quant=True):
 
     input_quant_params_matmul1 = deepcopy(input_quant_params)
     # post-softmax
@@ -50,10 +51,25 @@ def quant_model(model, input_quant_params={}, weight_quant_params={}, post_softm
         elif isinstance(m, nn.Linear):
             # Linear Layer
             idx = idx + 1 if idx != 0 else idx
+            use_flat_quant = 'qkv' in name or 'proj' in name or 'fc1' in name or 'fc2' in name
             if 'qkv' in name or 'fc1' in name or 'reduction' in name :
-                new_m = QuantLinear(m.in_features, m.out_features, input_quant_params_channel, weight_quant_params, norm_quant = False)
+                new_m = QuantLinear(
+                    m.in_features,
+                    m.out_features,
+                    input_quant_params_channel,
+                    weight_quant_params,
+                    norm_quant=False,
+                    flat_quant=flat_quant and use_flat_quant
+                )
             elif 'fc2' in name or ("proj" in name ):
-                new_m = QuantLinear_no_b(m.in_features, m.out_features, input_quant_params_channel, weight_quant_params, norm_quant = False)
+                new_m = QuantLinear_no_b(
+                    m.in_features,
+                    m.out_features,
+                    input_quant_params_channel,
+                    weight_quant_params,
+                    norm_quant=False,
+                    flat_quant=flat_quant and use_flat_quant
+                )
             else:
                 new_m = QuantLinear(m.in_features, m.out_features, input_quant_params, weight_quant_params,)
             new_m.weight.data = m.weight.data
@@ -86,3 +102,15 @@ def set_initquant_state(model, inited=False):
     for m in model.modules():
         if isinstance(m, (QuantConv2d, QuantLinear, QuantMatMul, QuantLinear_no_b)):
             m.set_initquant_state(inited = inited)
+
+
+def set_flat_transform_state(model, enabled=True):
+    for m in model.modules():
+        if isinstance(m, (QuantLinear, QuantLinear_no_b)) and hasattr(m, 'set_flat_transform_state'):
+            m.set_flat_transform_state(enabled)
+
+
+def reparameterize_flat_transforms(model):
+    for m in model.modules():
+        if isinstance(m, (QuantLinear, QuantLinear_no_b)) and hasattr(m, 'reparameterize_flat_transform'):
+            m.reparameterize_flat_transform()

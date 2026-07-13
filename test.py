@@ -37,7 +37,7 @@ def get_args_parser():
                         type=int, help='bit-precision of weights')
     parser.add_argument('--a_bits', default=4,
                         type=int, help='bit-precision of activation')
-    parser.add_argument('--post-softmax-quantizer', default='demax',
+    parser.add_argument('--post-softmax-quantizer', default='log2',
                         choices=['no', 'uniform', 'demax', 'demaxlog', 'log2', 'logsqrt2', 'logqurt2', 'atq'],
                         help='quantizer for post-softmax attention scores')
     parser.add_argument('--attn-atq-percentile', default=95.0,
@@ -46,6 +46,10 @@ def get_args_parser():
                         help='search log2 attention delta from 0.5 and nonzero candidates 0.5 +/- 2^(-k), k=1..K')
     parser.add_argument('--visual', action='store_true',
                         help='save pre/post attention score quantization heatmaps to attn_debug_outputs')
+    parser.add_argument('--flat-epochs', default=15, type=int,
+                        help='epochs used to learn reversible affine transforms for qkv/proj/fc1/fc2')
+    parser.add_argument('--flat-lr', default=1e-4, type=float,
+                        help='learning rate for reversible affine transform calibration')
 
     return parser
 
@@ -85,6 +89,39 @@ def search_alph(alph_values, child_module, input_data, output_data, name, search
             
         for module in modules:
             set_initquant_state(module, True)
+
+
+def train_flat_transform(child_module, input_data, output_data, name, target_module, modules, epochs, lr):
+    if epochs <= 0 or getattr(target_module, 'flat_transform', None) is None:
+        return
+
+    for module in modules:
+        set_quant_state(module, input_quant=True, weight_quant=True)
+        set_initquant_state(module, False)
+    target_module.set_flat_transform_state(True)
+
+    for param in child_module.parameters():
+        param.requires_grad = False
+    trainable_params = list(target_module.flat_transform.parameters())
+    for param in trainable_params:
+        param.requires_grad = True
+
+    optimizer = torch.optim.AdamW(trainable_params, lr=lr)
+    child_module.eval()
+    for epoch in range(epochs):
+        for module in modules:
+            set_initquant_state(module, False)
+        optimizer.zero_grad(set_to_none=True)
+        output = child_module(input_data)
+        loss = lp_loss(output, output_data, p=2, reduction='all')
+        loss.backward()
+        optimizer.step()
+
+    target_module.reparameterize_flat_transform()
+    for module in modules:
+        set_quant_state(module, input_quant=True, weight_quant=True)
+        set_initquant_state(module, False)
+    print("name: ", name, "flat_transform: ", target_module.__class__.__name__, "loss: ", loss.detach())
 
 
 def collect_fp_matmul2_inputs(model, data):
@@ -218,12 +255,12 @@ def main():
         atq_percentile=args.attn_atq_percentile,
         log_delta_search_k=args.log_delta_search_K,
         visual=args.visual,
-        visual_dir='attn_debug_outputs'
+        visual_dir='attn_debug_outputs',
+        flat_quant=True
     )
     q_model.to(device)
     q_model.eval()
     
-    @torch.inference_mode()
     def recon_model(module: nn.Module, fp_module: nn.Module, name_module = None):
 
         for name, child_module in module.named_children():
@@ -249,6 +286,7 @@ def main():
                 alph_values = [0.0, 0.05, 0.1, 0.15, 0.2, 0.25]
                 matmul2.use_quantizer_A = False
                 search_alph(alph_values, child_module, input_data, output_data, name, qkv, [qkv, matmul1, matmul2])
+                train_flat_transform(child_module, input_data, output_data, name + ".qkv", qkv, [qkv, matmul1, matmul2], args.flat_epochs, args.flat_lr)
                 matmul2.use_quantizer_A = True
                 matmul2.quantizer_A.inited= False
                 
@@ -256,15 +294,18 @@ def main():
                 print("start quant normproj")
                 alph_values = [-1, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1] 
                 search_alph(alph_values, child_module, input_data, output_data, name, proj, [proj])
+                train_flat_transform(child_module, input_data, output_data, name + ".proj", proj, [proj], args.flat_epochs, args.flat_lr)
                 set_quant_state(proj, input_quant=True, weight_quant=True)
 
                 print("start quant normfc1")
                 alph_values = [0.0, 0.05, 0.1, 0.15, 0.2, 0.25]
                 search_alph(alph_values, child_module, input_data, output_data, name, fc1, [fc1])
+                train_flat_transform(child_module, input_data, output_data, name + ".fc1", fc1, [fc1], args.flat_epochs, args.flat_lr)
 
                 print("start quant normfc2")
                 alph_values = [-1, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1] if args.calib_batchsize >=256 else [-1]
                 search_alph(alph_values, child_module, input_data, output_data, name, fc2, [fc2])
+                train_flat_transform(child_module, input_data, output_data, name + ".fc2", fc2, [fc2], args.flat_epochs, args.flat_lr)
   
                 set_quant_state(child_module, input_quant=True, weight_quant=True)
             
@@ -278,6 +319,8 @@ def main():
 
             elif getattr(fp_module, name, None) is not None:
                 recon_model(child_module, getattr(fp_module, name), name) 
+
+    recon_model(q_model, model)
 
     set_quant_state(q_model, input_quant=True, weight_quant=True)
     with torch.inference_mode():

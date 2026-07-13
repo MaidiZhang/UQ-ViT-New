@@ -114,7 +114,8 @@ class UniformQuantizer(nn.Module):
             self.delta, self.zero_point = self.init_quantization_scale(x, self.channel_wise)
             self.inited = True
 
-        x_dequant = (torch.clamp(torch.round(x / self.delta) + self.zero_point, 0, self.n_levels - 1) - self.zero_point) * self.delta
+        x_quant = (torch.clamp(torch.round(x / self.delta) + self.zero_point, 0, self.n_levels - 1) - self.zero_point) * self.delta
+        x_dequant = x + (x_quant - x).detach()
         return x_dequant
     
 
@@ -181,7 +182,8 @@ class UniformQuantizer(nn.Module):
         if self.inited is False:
             self.delta = self.init_quantization_scale_symmetric(x, self.channel_wise, None)
             self.inited = True
-        x_dequant = torch.clamp(torch.round(x / self.delta), -self.n_levels/2, self.n_levels/2 - 1) * self.delta
+        x_quant = torch.clamp(torch.round(x / self.delta), -self.n_levels/2, self.n_levels/2 - 1) * self.delta
+        x_dequant = x + (x_quant - x).detach()
         return x_dequant
 
     def init_quantization_scale_symmetric(self, x: torch.Tensor, channel_wise: bool = False, head_num = None):
